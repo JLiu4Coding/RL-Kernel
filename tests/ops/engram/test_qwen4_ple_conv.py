@@ -7,7 +7,7 @@ import torch
 
 from rl_engine.kernels.ops.cuda.engram.qwen4_ple import _validate_conv_grid, ple_conv_cuda
 from rl_engine.kernels.ops.pytorch.engram.qwen4_ple import dilated_conv
-from tests.ops.engram.qwen4_ple_vjp_oracle import conv_oracle
+from tests.ops.engram.qwen4_ple_vjp_oracle import assert_same_bits, conv_oracle
 
 GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or bool(torch.version.hip), reason="NVIDIA CUDA required"
@@ -75,7 +75,7 @@ def test_cuda_conv_forward_backward(dtype, lengths, width, taps, dilation):
     expected = conv_oracle(x, w, lengths, dilation=dilation, state=s)
     tol = 0.01 if dtype == torch.bfloat16 else 2e-6
     torch.testing.assert_close(actual[0], expected[0], rtol=tol, atol=tol)
-    assert torch.equal(actual[1], expected[1])
+    assert_same_bits(actual[1], expected[1])
     assert torch.equal(s, before)
     assert actual[1].data_ptr() != s.data_ptr() or s.numel() == 0
     dy = tuple(torch.randn_like(out) for out in actual)
@@ -95,11 +95,11 @@ def test_cuda_conv_prefill_decode_and_packed_isolation(dtype):
     for start, stop in ((0, 2), (2, 3), (3, 13)):
         out, history = ple_conv_cuda(x[start:stop], w, (stop - start,), state=history)
         pieces.append(out)
-    assert torch.equal(torch.cat(pieces), whole[:13])
-    assert torch.equal(history[0], final[0])
+    assert_same_bits(torch.cat(pieces), whole[:13])
+    assert_same_bits(history[0], final[0])
     alone, state = ple_conv_cuda(x[13:], w, (7,), state=s[1:])
-    assert torch.equal(alone, whole[13:])
-    assert torch.equal(state[0], final[1])
+    assert_same_bits(alone, whole[13:])
+    assert_same_bits(state[0], final[1])
 
 
 @GPU
@@ -116,7 +116,10 @@ def test_cuda_conv_repeatability_and_unused_gradients(use):
             )
         )
     for a, b in zip(*grads, strict=True):
-        assert (a is None and b is None) or torch.equal(a, b)
+        if a is None:
+            assert b is None
+        else:
+            assert_same_bits(a, b)
     assert (grads[0][1] is None) == (use == "state")
 
 
@@ -142,3 +145,43 @@ def test_cuda_conv_history_preserves_raw_bf16_bits():
     w = torch.zeros((1, 4, 4), device="cuda", dtype=torch.bfloat16)
     _, new = ple_conv_cuda(x, w, (0,), state=state)
     assert torch.equal(new.view(torch.int16), state.view(torch.int16))
+
+
+@pytest.mark.parametrize("dilation", [1.5, True, False, 0, -1])
+def test_reference_rejects_invalid_dilation(dilation):
+    x, w, _ = inputs()
+    with pytest.raises(ValueError, match="dilation"):
+        dilated_conv(x, w, (0, 2, 11), dilation=dilation)
+
+
+@GPU
+def test_state_only_skips_weight_kernel(monkeypatch):
+    from rl_engine.backends.shared.triton.embedding import qwen4_ple_conv as backend
+
+    monkeypatch.setattr(backend, "_weight_backward", None)
+    x, w, s = inputs(device="cuda")
+    _, hist = ple_conv_cuda(x, w, (0, 2, 11), state=s)
+    _, ref = dilated_conv(x, w, (0, 2, 11), state=s)
+    dy = torch.randn_like(hist)
+    got = torch.autograd.grad(hist, (x, w, s), dy, allow_unused=True)
+    want = torch.autograd.grad(ref, (x, s), dy)
+    assert got[1] is None
+    assert torch.equal(got[0], want[0]) and torch.equal(got[2], want[1])
+
+
+@GPU
+def test_state_storage_beyond_signed_int32():
+    # One row beyond 2**31 with the released history geometry. Zero tokens
+    # make both state copies independently checkable, including the last row.
+    n = 2**31 // (9 * 4 * 2048) + 1
+    if torch.cuda.mem_get_info()[0] < 24 * 1024**3:
+        pytest.skip("large state boundary requires 24 GiB free")
+    x = torch.empty((0, 4, 2048), device="cuda", dtype=torch.bfloat16)
+    w = x.new_zeros((4, 2048, 4))
+    s = x.new_zeros((n, 9, 4, 2048))
+    s[-1].fill_(3)
+    s.requires_grad_()
+    _, out = ple_conv_cuda(x, w, (0,) * n, state=s)
+    assert torch.equal(out, s)
+    (ds,) = torch.autograd.grad(out, s, s.detach())
+    assert torch.equal(ds, s)

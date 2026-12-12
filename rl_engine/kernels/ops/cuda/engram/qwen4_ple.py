@@ -17,7 +17,7 @@ from rl_engine.kernels.ops.pytorch.engram.qwen4_ple import (
 
 class _PLEGate(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, key, value, hidden, norm_key, norm_query, norm_conv, eps):
+    def forward(ctx, key, value, hidden, norm_key, norm_query, norm_conv, eps, save):
         from rl_engine.backends.shared.triton.embedding.qwen4_ple_gate import launch
 
         tensors = tuple(
@@ -25,10 +25,13 @@ class _PLEGate(torch.autograd.Function):
         )
         ctx.set_materialize_grads(False)
         gated, normalized = torch.empty_like(tensors[2]), torch.empty_like(tensors[2])
-        kh, qh = torch.empty_like(gated), torch.empty_like(gated)
-        stats = torch.empty((*gated.shape[:2], 6), device=gated.device, dtype=torch.float32)
+        kh = qh = stats = None
+        if save:
+            kh, qh = torch.empty_like(gated), torch.empty_like(gated)
+            stats = torch.empty((*gated.shape[:2], 6), device=gated.device, dtype=torch.float32)
         launch(*tensors, gated, normalized, kh, qh, stats, eps)
-        ctx.save_for_backward(*tensors, gated, kh, qh, stats)
+        if save:
+            ctx.save_for_backward(*tensors, gated, kh, qh, stats)
         return gated, normalized
 
     @staticmethod
@@ -37,9 +40,9 @@ class _PLEGate(torch.autograd.Function):
         from rl_engine.backends.shared.triton.embedding.qwen4_ple_gate import backward
 
         if d_gated is None and d_normalized is None:
-            return (None,) * 7
+            return (None,) * 8
         grads = backward(ctx.saved_tensors[:6], ctx.saved_tensors[6:], d_gated, d_normalized)
-        return (*grads, None)
+        return (*grads, None, None)
 
 
 def ple_gate_cuda(
@@ -68,7 +71,9 @@ def ple_gate_cuda(
     if hidden.dtype not in (torch.bfloat16, torch.float32) or hidden.shape[-1] > 4096:
         raise ValueError("CUDA gate supports BF16/FP32 and hidden width <= 4096")
     with torch.cuda.device(hidden.device):
-        return _PLEGate.apply(key, value, hidden, norm_key, norm_query, norm_conv, eps)
+        args = (key, value, hidden, norm_key, norm_query, norm_conv)
+        save = torch.is_grad_enabled() and any(t.requires_grad for t in args)
+        return _PLEGate.apply(*args, eps, save)
 
 
 def ple_lookup_cuda(table: Tensor, indices: Tensor) -> Tensor:
@@ -106,7 +111,7 @@ def ple_lookup_cuda(table: Tensor, indices: Tensor) -> Tensor:
 
 class _PLEConv(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, state, lengths, dilation):
+    def forward(ctx, x, weight, state, lengths, dilation, save):
         from rl_engine.backends.shared.triton.embedding.qwen4_ple_conv import launch
 
         x, weight, state = (t.contiguous() for t in (x, weight, state))
@@ -114,8 +119,9 @@ class _PLEConv(torch.autograd.Function):
         for count in lengths:
             offsets.append(offsets[-1] + count)
         offsets = torch.tensor(offsets, device=x.device, dtype=torch.int64)
-        output, new_state, z = launch(x, weight, state, offsets, lengths, dilation)
-        ctx.save_for_backward(x, weight, state, offsets, z)
+        output, new_state, z = launch(x, weight, state, offsets, lengths, dilation, save=save)
+        if save:
+            ctx.save_for_backward(x, weight, state, offsets, z)
         ctx.lengths, ctx.dilation = lengths, dilation
         ctx.set_materialize_grads(False)
         return output, new_state
@@ -126,10 +132,10 @@ class _PLEConv(torch.autograd.Function):
         from rl_engine.backends.shared.triton.embedding.qwen4_ple_conv import backward
 
         if dy is None and dstate is None:
-            return (None,) * 5
+            return (None,) * 6
         x, weight, state, offsets, z = ctx.saved_tensors
         grads = backward(x, weight, state, offsets, ctx.lengths, ctx.dilation, z, dy, dstate)
-        return (*grads, None, None)
+        return (*grads, None, None, None)
 
 
 def _validate_conv_grid(lengths: tuple[int, ...], reach: int) -> None:
@@ -184,7 +190,158 @@ def ple_conv_cuda(
     with torch.cuda.device(x.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("checked PLE convolution does not support CUDA graph capture")
-        return _PLEConv.apply(x, weight, state, lengths, dilation)
+        save = torch.is_grad_enabled() and any(t.requires_grad for t in (x, weight, state))
+        return _PLEConv.apply(x, weight, state, lengths, dilation, save)
+
+
+def _project_frozen(embed, weight):
+    """Tile output channels only. The frozen embedding needs no gradient."""
+    from rl_engine.backends.shared.triton.gemm.det_gemm import deterministic_gemm_triton
+
+    # Tree merge grid.y is ceil(M*N/256). For T>32, the Qwen4 key
+    # weight gradient alone has 2048*8192 elements, one block too many.
+    limit = 65535 * 256
+    rows = max(
+        embed.shape[0],
+        (
+            embed.shape[1]
+            if weight.requires_grad and torch.is_grad_enabled() and embed.shape[0] > 32
+            else 1
+        ),
+    )
+    if rows * weight.shape[0] <= limit:
+        return deterministic_gemm_triton(embed, weight.t())
+    if rows > limit:
+        raise ValueError("split PLE tokens into smaller chunks")
+    width = max(1, min(limit // rows, (weight.shape[0] + 1) // 2))
+    return torch.cat(
+        [deterministic_gemm_triton(embed, part.t()) for part in weight.split(width)], dim=1
+    )
+
+
+def _wide_weight_grad(dy: Tensor, embed: Tensor) -> Tensor:
+    """Frozen projection VJP. Forward has checked the int32 product and grid limits."""
+    from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
+
+    k, m = dy.shape
+    n = embed.shape[1]
+    if not k:
+        return embed.new_zeros((m, n))
+    # Compact unusual views before taking the transpose so the kernel's int32
+    # offsets stay bounded by numel. Ordinary contiguous inputs need no copy.
+    a = dy.contiguous().t()
+    b = embed.contiguous()
+    out = embed.new_empty((m, n), dtype=torch.bfloat16)
+    # Only output tiling changes. Each dot walks K in the original 32-element
+    # blocks and rounds once, at the final store.
+    _det_gemm_fp32_kernel[((m + 31) // 32, (n + 63) // 64)](
+        a,
+        b,
+        out,
+        m,
+        n,
+        k,
+        *a.stride(),
+        *b.stride(),
+        *out.stride(),
+        BLOCK_M=32,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        PROMOTE_INPUTS=True,
+    )
+    return out
+
+
+def _wide_project(embed: Tensor, weight: Tensor) -> Tensor:
+    """Specialize one short Qwen4 tile, preserving the shared FP32 K loop."""
+    from rl_engine.backends.shared.triton.gemm import det_gemm as gemm
+
+    m, k = embed.shape
+    n = weight.shape[0]
+    if not (
+        1 <= m <= 16
+        and k == 2048
+        and n in (2048, 8192)
+        and embed.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        return gemm._triton_gemm_fp32(embed, weight.t())
+    b = weight.t()
+    out = embed.new_empty((m, n), dtype=torch.float32)
+    gemm._det_gemm_fp32_kernel[(1, n // 64)](
+        embed,
+        b,
+        out,
+        m,
+        n,
+        k,
+        *embed.stride(),
+        *b.stride(),
+        *out.stride(),
+        BLOCK_M=16,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        PROMOTE_INPUTS=True,
+        num_warps=4,
+        num_stages=4,
+    )
+    return out
+
+
+class _WideProjection(torch.autograd.Function):
+    """Reuse the fixed FP32 GEMM for both directions, with a frozen left operand."""
+
+    @staticmethod
+    def forward(ctx, embed, weight):
+        if embed.requires_grad:
+            raise ValueError("PLE table rows must be frozen")
+        # The shared FP32 kernel uses signed 32-bit stride products.
+        if max(embed.numel(), weight.numel(), embed.shape[0] * weight.shape[0]) >= 2**31:
+            raise ValueError("split wide PLE projections into smaller chunks")
+        if max(weight.shape) > 65535 * 64:
+            raise ValueError("wide projection exceeds the GEMM grid limit")
+        ctx.save_for_backward(embed)
+        if not embed.shape[0]:
+            return embed.new_empty((0, weight.shape[0]), dtype=torch.float32)
+        return _wide_project(embed, weight)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        (embed,) = ctx.saved_tensors
+        with torch.cuda.device(embed.device):
+            return None, _wide_weight_grad(dy, embed)
+
+
+def _wide_branch(embed, hidden, weights, lengths, dilation, eps, state, mask):
+    # Round the convolution input even for prefill. Otherwise the same row
+    # would change precision when it crosses a BF16 cache boundary.
+    for t in (weights.conv, state):
+        if t is not None and (t.device != hidden.device or t.dtype != hidden.dtype):
+            raise ValueError("conv and history must match hidden dtype/device")
+    key = _WideProjection.apply(embed, weights.key).reshape_as(hidden)
+    value = _WideProjection.apply(embed, weights.value)
+    x = hidden.float()
+    gated, norm = ple_gate_cuda(
+        key,
+        value,
+        x,
+        weights.norm_key.float(),
+        weights.norm_query.float(),
+        weights.norm_conv.float(),
+        eps=eps,
+    )
+    if mask is not None:
+        gated = gated * mask[:, None, None]
+        norm = norm * mask[:, None, None]
+    out, history = ple_conv_cuda(
+        norm.bfloat16().float(),
+        weights.conv.float(),
+        lengths,
+        dilation=dilation,
+        state=None if state is None else state.float(),
+    )
+    return (x + (gated + out)).bfloat16(), history.bfloat16()
 
 
 def ple_forward_cuda(
@@ -197,8 +354,14 @@ def ple_forward_cuda(
     eps: float = 1e-6,
     state: Tensor | None = None,
     mask: Tensor | None = None,
+    wide: bool = True,
 ) -> tuple[Tensor, Tensor]:
     """BF16 PLE operator from global IDs, with reused deterministic projections.
+
+    The default keeps projections, gate, convolution and residual
+    arithmetic in FP32, except the BF16 convolution cache boundary. This changes
+    output bytes relative to the legacy wide=False tree. Training and decode must
+    always select the same profile.
 
     Host/sharded tables explicitly use the synchronous checkpoint lookup adapter;
     same-device tables use the bit-preserving CUDA gather. This is a local operator
@@ -246,11 +409,12 @@ def ple_forward_cuda(
             or mask.device != hidden.device
         ):
             raise ValueError("mask must be bool [T] on the hidden device")
-        from rl_engine.backends.shared.triton.gemm.det_gemm import deterministic_gemm_triton
 
+        if wide:
+            return _wide_branch(embed, hidden, weights, lengths, dilation, eps, state, mask)
         if tokens:
-            key = deterministic_gemm_triton(embed, weights.key.t()).reshape_as(hidden)
-            value = deterministic_gemm_triton(embed, weights.value.t())
+            key = _project_frozen(embed, weights.key).reshape_as(hidden)
+            value = _project_frozen(embed, weights.value)
         else:
             # No arithmetic rows: preserve zero-sized autograd edges without a zero-grid launch.
             key = F.linear(embed, weights.key).reshape_as(hidden)

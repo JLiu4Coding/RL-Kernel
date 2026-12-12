@@ -175,7 +175,7 @@ def dilated_conv(
     """
     if x.ndim != 3 or weight.ndim != 3 or weight.shape[:2] != x.shape[1:]:
         raise ValueError("expected x [T,C,H], weight [C,H,K]")
-    if dilation < 1 or weight.shape[-1] < 1:
+    if type(dilation) is not int or dilation < 1 or weight.shape[-1] < 1:
         raise ValueError("dilation and tap count must be positive")
     if not lengths or any(type(n) is not int or n < 0 for n in lengths):
         raise ValueError("lengths must contain nonnegative integers for at least one request")

@@ -126,7 +126,35 @@ The checkpoint has key projection `[8192,2048]`, value projection `[2048,2048]`,
 three norm weights `[8192]`, and convolution `[8192,1,4]`, all BF16. These match
 the reference after reshaping norms to `[4,2048]` and convolution to `[4,2048,4]`.
 The two small head-size/offset buffers are I64 `[16]`; the inspector verified their
-cumulative relationship. No table-weight values were read.
+cumulative relationship. The metadata-only command reads no table weights.
+
+### Sampled checkpoint placement
+
+With the QW4-10 producer overlay above, run from the checkout root:
+
+```bash
+python -m benchmarks.operators.embedding.check_qwen4_ple_checkpoint --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d --device cpu
+```
+
+The CPU check used 57 real rows from 46 shards and all six trainable BF16
+tensors. The producer's vocabulary sizes, offsets and layer multipliers matched
+the checkpoint buffers. Samples include all head starts, both sides of the
+boundaries before shards 1, 63, 64 and 127, the last logical row and the
+32 IDs produced for tokens 5 and 7 with EOS history. The first global padding
+row was rejected. The reference residual and cache bytes matched for a
+compact table and both exported and runtime-height shard views. Views share
+backing memory with distinct slots for sampled addresses. Only sampled rows
+are populated. The hidden input is synthetic.
+
+Use `--device cuda` for the corresponding CUDA placement check. On H100 NVL
+with PyTorch 2.8.0+cu128, offline replay of the same sample produced identical
+residual and history bytes across the three local placements. Repeating under
+Compute Sanitizer produced the same report with zero memory errors. CPU and
+CUDA agreed on input IDs, sampled row bytes and all six weight digests. The
+CPU eager and CUDA output and history digests differed. This check measures
+placement invariance within each backend and does not quantify cross-backend
+numerical error. It does not establish multi-rank PLE placement equality (QW4-11),
+VeOmni/vLLM loader equivalence (QW4-04) or full-chain parity (QW4-29).
 
 ## Arithmetic and state
 
@@ -496,3 +524,152 @@ with three warmups and ten samples are below.
 The full pipeline was 17-18% slower than eager. Output mismatches against
 native arithmetic were 4659/8192 at T1 and 79576/131072 at T16, with maximum
 absolute differences of 0.046875 and 0.0625. See the [logs and raw samples](evidence/qwen4_ple/).
+
+
+## Review follow-up and qualification protocol
+
+The measurements above predate the indexing, state-only backward and inference
+storage changes. They apply to the recorded snapshots. The new tests exercise
+the 2^31 state-element boundary, training vs single-token inference, unrelated
+packed requests and activation/history gradients with matched upstream gradients.
+Shared parameter gradients repeat on identical inputs. Removing a request changes
+their mathematical sum. Canonical reduction over independently split backward
+calls remains open.
+
+[WS1 sections 3-5](../contracts/ws1-numerical-precision-standard.md) require
+same-source BF16 inputs and upstream gradients upcast for FP32 reference evaluation,
+with TF32 and autocast off. The reference result stays FP32. The accuracy runner
+uses the repository resolver for embedding (elementwise) and projections
+(reduction). Frozen gather additionally requires exact copies. Gate, convolution
+and full PLE have no explicit class in the standard. The runner flags their
+reduction rows as proposed because they include feature, tap or GEMM reductions.
+The reduction thresholds are 0.05 + 0.02 times absolute reference for forward
+and 0.1 + 0.02 times absolute reference for gradients. No private relaxation
+is applied. The runner exits nonzero on any failed CUDA row, even proposed ones.
+CPU smoke mode is diagnostic. It runs eager BF16 in place of CUDA.
+
+For each tensor the report separates FP32 bit differences after promotion,
+nonfinite values and failures of the elementwise inequality. Relative error uses
+a denominator floor of 1e-12. Native BF16 traces compare gather, both projections,
+gated and normalized values, convolution and residual stages. Repeating the trace
+with the same tree projections controls for projection differences. Native BF16
+agreement does not replace the FP32 check or the raw-bit invariance tests.
+The existing rounded VJP oracle is a separate diagnostic. WS1 does not prescribe
+a second implementation of the entire Triton reduction tree for this operator.
+
+With the pinned producer overlay described above, run from the checkout root.
+
+```bash
+QW4_10_HANDOFF=1 PLE_PROFILE=1 EVIDENCE=artifacts/ple-review bash scripts/validate_qwen4_ple_cuda.sh
+python -m benchmarks.operators.embedding.qualify_qwen4_ple --cpu-smoke --output cpu.json
+```
+
+The profile rotates case order and records synchronized wall, submission and
+CUDA event intervals, peak incremental allocated bytes and a T16 profiler trace.
+Submission includes any blocking validation. Event intervals can include device
+idle time. Neither is a pure kernel timer. Compare the native, tree-GEMM with
+eager gate/conv, and candidate paths separately for forward and retained-graph
+backward. Stage probes include preallocated gather, bounds synchronization,
+allocation, offset transfer, projection, gate and convolution. They are not
+additive. The workload uses a synthetic resident table and excludes hashing.
+For before/after comparison run the identical measurement modules on both source
+trees with the same device and software, then pass the old JSON via `--compare`.
+The comparison checks recorded tensor digests before evaluating accuracy status.
+
+### Default CUDA arithmetic
+
+The CUDA pipeline uses `wide=True` by default. Select `wide=False` only to
+reproduce the earlier BF16 tree. Both training and rollout must use the
+same profile. The shared fixed-tile FP32 GEMM runs with TF32 disabled, including
+the weight gradient. Its standard autograd wrapper rounds upstream gradients to
+BF16, so this frozen-table path calls the FP32 primitive directly in both directions.
+The gate, convolution and residual arithmetic stay FP32. The normalized convolution
+input rounds to BF16 even within prefill so crossing a cache boundary preserves
+the same input. External hidden, table, weights, output and history remain BF16.
+This is an arithmetic change and does not promise the old tree's output bytes.
+
+The standard CUDA runner checks the exact lookup and 27 wide component and
+pipeline rows. Standalone component outputs round at their test boundaries.
+The pipeline check uses the public default with actual internal precision.
+Use `--compare-tree` (formerly `--wide`) to require both profiles to pass with
+identical upstream gradients. The native and shared-projection traces always
+describe the legacy tree. Compare digests only between matching profiles.
+
+The profiler also tests a fixed-weight inference snapshot with concatenated
+key/value projection columns. It reuses the BF16 tree, checks both projection
+and pipeline bytes before timing, and measures packing cost separately. Rebuild
+the snapshot on every weight update. The production path has no persistent cache.
+
+### H100 NVL qualification scope
+
+With PyTorch 2.8.0+cu128 and Triton 3.4.0, all 27 wide checks passed on
+(T, H) = (8, 16), (1, 2048) and (16, 2048) with seed 92311. The last shape
+also passed seeds 92312 through 92315. For the key projection weight gradient
+at (16, 2048), seed 92311, the legacy tree exceeded the proposed gradient
+tolerance on 1,575,149 elements. Wide exceeded it on zero. The fused operator
+classification remains provisional. The paired run failed on the
+legacy path. After the default switch, the standard command with the
+QW4-10 overlay passed 151 tests, with zero memcheck errors across 107 tests.
+All 28 accuracy rows passed on each of the seven distinct fixtures above.
+The recorded digests matched the corresponding entries from the earlier
+paired run, including the repeated T16 seed 92311. The tests cover synthetic
+operator inputs only. Per-request activation and cache gradients under batch
+changes do not establish invariance of parameter reductions across microbatches
+or tensor-parallel partitions.
+
+### Integrated projection backward
+
+The local CUDA weight gradient uses 32 by 64 output tiles, promotes inputs
+to FP32 and retains the shared kernel's 32-element K steps. It reads the
+transpose through strides and rounds to BF16 on store. Unusual gradient
+views are compacted before transposing. Forward and cache arithmetic are
+unchanged. The original 64 by 64 FP32 projection remains the benchmark
+reference. In the paired trial dictionaries, `wide` denotes that reference
+and `integrated` denotes the actual operator.
+
+For same-device regression checks set `PLE_COMPARE` to a previous default
+accuracy JSON from the same PyTorch build. Set `PLE_SWEEP=1` to run masked
+two-request cases with random output and history gradients across three
+seeds and seven token counts. Each trial compares gradient and output bytes
+before timing. The sweep measures retained-graph backward on synthetic inputs.
+
+On H100 NVL the integrated run passed 159 tests, including 115 under
+Compute Sanitizer with zero errors. All 111 P0 digests matched. For two
+masked requests at H2048, median backward wall time across seeds 92314
+through 92316 (24 samples per seed, four warmups) fell from 8.945 to
+7.636 ms at 2,048 tokens. At one token it moved from 1.387 to 1.391 ms,
+with no consistent speedup. A separate single-request, unit-gradient
+profile at 2,048 tokens measured 7.506 ms integrated and 3.985 ms native.
+These are retained-graph microbenchmarks, not end-to-end training rates.
+
+### Short forward projection
+
+For one through 16 tokens, contiguous [T,2048] rows and contiguous
+[8192,2048] or [2048,2048] weights, the shared FP32 kernel reads the
+transposed weight through strides. The fixed tile is 16 by 64 with K step
+32, four warps and four stages. Longer or unsupported layouts keep the
+original FP32 path. A BF16 dot candidate changed FP32 bytes and was excluded.
+
+On H100 NVL the checked forward took 523.2 versus 599.5 microseconds at
+one token and 519.6 versus 601.8 at 16. These are medians of three seed
+medians (92314 through 92316, six warmups, 40 samples), excluding hashing.
+The final suite passed 165 tests with 121 under memcheck and zero errors.
+The sampled CUDA output and history hashes matched the earlier CUDA replay.
+CPU eager versus CUDA maximum absolute differences were 0.015625 for the
+residual and 0.03125 for history. This is a cross-backend diagnostic.
+
+The [H100 measurements](evidence/qwen4_ple/h100-wide/timings.csv) separate
+the original projection profile, paired forward runs and masked two-request
+backward runs. In the initial profile, candidate means the BF16 tree and
+wide means the FP32 path. In the forward comparison, old uses the original
+FP32 GEMM and new includes short-token dispatch. For backward, wide is the
+original FP32 gradient and integrated is the 32 by 64 kernel. The medians
+are per seed. Use the median across seeds for each implementation.
+
+Run the comparison in a separate process from the repository root because
+it temporarily replaces the projection function. The script writes forward.json
+in the current directory. The backward sweep runs with PLE_SWEEP=1.
+
+```bash
+PYTHONPATH=. python docs/operators/evidence/qwen4_ple/h100-wide/compare_forward.py
+```

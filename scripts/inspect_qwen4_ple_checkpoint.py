@@ -3,7 +3,7 @@
 """Inspect pinned QW4-11 checkpoint metadata without downloading weight payloads.
 
 Read config/index JSON, safetensors headers and the small n-gram size/offset
-buffers only. This verifies storage layout, not weight contents or GPU parity.
+buffers by default. The optional sample callback can read bounded BF16 ranges.
 """
 
 import argparse
@@ -14,7 +14,7 @@ import struct
 import urllib.request
 
 
-def inspect(revision: str) -> dict:
+def inspect(revision: str, *, sample=None) -> dict:
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise ValueError("revision must be a pinned 40-character commit SHA")
     root = f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{revision}"
@@ -100,7 +100,7 @@ def inspect(revision: str) -> dict:
         if info["shape"] not in ([span, width], [physical, width]) or info["dtype"] != "BF16":
             raise ValueError(f"unexpected table shape/dtype: {name}: {info}")
         stored_heights.add(info["shape"][0])
-    return {
+    report = {
         "model": "Qwen/Qwen4-35B-A3B",
         "revision": revision,
         "layer_prefix": prefix,
@@ -123,6 +123,25 @@ def inspect(revision: str) -> dict:
         },
         "evidence": "config/index, headers and size/offset buffers only; no weight verification",
     }
+
+    if sample is not None:
+        report["multipliers"] = integer_buffer("layer_multipliers")
+
+        def fetch(name, offset, size):
+            info = entry(name)
+            start, end = info["data_offsets"]
+            if (
+                info["dtype"] != "BF16"
+                or end - start != math.prod(info["shape"]) * 2
+                or offset < 0
+                or not 0 < size <= 4194304
+                or offset + size > end - start
+            ):
+                raise ValueError("invalid BF16 range")
+            return read_range(names[name], 8 + headers[names[name]][0] + start + offset, size)
+
+        sample(report, shard_names, fetch)
+    return report
 
 
 if __name__ == "__main__":

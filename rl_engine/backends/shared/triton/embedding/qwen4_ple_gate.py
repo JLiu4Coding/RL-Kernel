@@ -53,14 +53,15 @@ def _gate(
     normalized = wide * rg * (1 + nc)
     tl.store(G + row * H + j, gated, mask)
     tl.store(N + row * H + j, normalized, mask)
-    tl.store(KH + row * H + j, k, mask)
-    tl.store(QH + row * H + j, x, mask)
-    tl.store(STATS + row * 6 + 0, rk)
-    tl.store(STATS + row * 6 + 1, rq)
-    tl.store(STATS + row * 6 + 2, rg)
-    tl.store(STATS + row * 6 + 3, dot)
-    tl.store(STATS + row * 6 + 4, magnitude)
-    tl.store(STATS + row * 6 + 5, gate)
+    if STATS is not None:
+        tl.store(KH + row * H + j, k, mask)
+        tl.store(QH + row * H + j, x, mask)
+        tl.store(STATS + row * 6 + 0, rk)
+        tl.store(STATS + row * 6 + 1, rq)
+        tl.store(STATS + row * 6 + 2, rg)
+        tl.store(STATS + row * 6 + 3, dot)
+        tl.store(STATS + row * 6 + 4, magnitude)
+        tl.store(STATS + row * 6 + 5, gate)
 
 
 def launch(
@@ -167,17 +168,17 @@ def _backward_rows(
 
 @triton.jit
 def _fold_norm(P, D, T: tl.constexpr, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
-    j = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    j = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     acc = tl.full((BLOCK,), 0, tl.float32)
     # Fixed left fold in logical token order, no atomics or batch-dependent tree.
-    for t in range(T):
-        acc = acc + tl.load(P + t * C * H + j, j < C * H, 0)
+    for t in tl.range(0, T):
+        acc = acc + tl.load(P + j + t.to(tl.int64) * C * H, j < C * H, 0)
     tl.store(D + j, acc, j < C * H)
 
 
 @triton.jit
 def _fold_value(P, D, T: tl.constexpr, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
-    j = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    j = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     token, feature = j // H, j % H
     acc = tl.full((BLOCK,), 0, tl.float32)
     for c in range(C):

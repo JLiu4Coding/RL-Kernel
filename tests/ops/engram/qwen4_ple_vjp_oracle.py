@@ -79,3 +79,12 @@ def conv_oracle(x, weight, lengths, dilation=3, state=None):
         histories.append(history[-reach:].to(dtype) if reach else history[:0].to(dtype))
         start += count
     return torch.cat(outputs), torch.stack(histories)
+
+
+def assert_same_bits(actual, expected):
+    """Arithmetic fixtures must be finite. Payload-copy tests compare raw bits separately."""
+    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+    assert torch.isfinite(actual).all()
+    assert torch.equal(
+        actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+    )

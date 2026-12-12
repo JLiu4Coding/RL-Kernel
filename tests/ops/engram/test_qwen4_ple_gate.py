@@ -7,7 +7,7 @@ import torch
 
 from rl_engine.kernels.ops.cuda.engram.qwen4_ple import ple_gate_cuda
 from rl_engine.kernels.ops.pytorch.engram.qwen4_ple import ple_gate_reference
-from tests.ops.engram.qwen4_ple_vjp_oracle import gate_oracle
+from tests.ops.engram.qwen4_ple_vjp_oracle import assert_same_bits, gate_oracle
 
 GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or bool(torch.version.hip), reason="NVIDIA CUDA required"
@@ -139,7 +139,7 @@ def test_cuda_gate_unused_outputs_and_repeatability(tokens, use):
         if a is None:
             assert b is None
         else:
-            assert torch.equal(a, b)
+            assert_same_bits(a, b)
     assert (gradients[0][-1] is None) == (use == "gated")
 
 
@@ -158,7 +158,7 @@ def test_cuda_gate_zero_dot_and_activation_gradient_batch_invariance():
     part = ple_gate_cuda(*subset)
     dp = torch.autograd.grad(part, subset, tuple(torch.ones_like(t) for t in part))
     for a, b in zip(dp[:3], grads[:3], strict=True):
-        assert torch.equal(a, b[2:3])
+        assert_same_bits(a, b[2:3])
 
 
 @GPU
@@ -174,7 +174,7 @@ def test_cuda_gate_nonzero_gradient_batch_invariance():
     part = ple_gate_cuda(*subset)
     partial = torch.autograd.grad(part, subset, tuple(t[::2] for t in upstream))
     for a, b in zip(partial[:3], gradients[:3], strict=True):
-        assert torch.equal(a, b[::2])
+        assert_same_bits(a, b[::2])
 
 
 @GPU
